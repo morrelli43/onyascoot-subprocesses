@@ -10,21 +10,24 @@ import re
 
 def normalize_phone(phone: str) -> str:
     """
-    Universally normalize an Australian phone number to 04...
-    Strips all non-digit characters. Converts 614... to 04...
+    Universally normalize an Australian phone number to 0XXXXXXXXX (mobile 04... or landline 02/03/07/08...).
+    Strips all non-digit characters. Converts +61 / 61 / 061 / 9-digit AU formats to leading 0.
     """
     if not phone:
         return ""
-    
+
     # Strip all non-digits
     digits = ''.join(filter(str.isdigit, str(phone)))
-    
-    if digits.startswith("614") and len(digits) == 11:
+
+    if re.match(r'^61[23478]\d{8}$', digits):
         return "0" + digits[2:]
-        
-    if digits.startswith("0614") and len(digits) == 12:
-         return "0" + digits[3:]
-         
+
+    if re.match(r'^061[23478]\d{8}$', digits):
+        return "0" + digits[3:]
+
+    if re.match(r'^[23478]\d{8}$', digits):
+        return "0" + digits
+
     return digits
 
 
@@ -296,15 +299,6 @@ class ContactStore:
         self.custom_id_index: Dict[str, str] = {} # custom_id -> contact_id
         self.name_index: Dict[str, str] = {}     # normalized name -> contact_id
         
-    def add_contact(self, contact: Contact, source_of_truth: str = 'square', authoritative: bool = False) -> str:
-        """Add or merge a contact by checking multiple identifiers."""
-        # Enforce defaults for AU
-        for addr in contact.addresses:
-            if not addr.get('state'):
-                addr['state'] = 'Victoria'
-            if not addr.get('country'):
-                addr['country'] = 'AU'
-
     def add_contact(self, contact: Contact, source_of_truth: str = 'square', authoritative: bool = False) -> str:
         """Add or merge a contact by checking multiple identifiers."""
         # Enforce defaults for AU

@@ -111,6 +111,7 @@ class GoogleContactsConnector:
         self.credentials_file = credentials_file
         self.token_file = token_file
         self.service = None
+        self._creds = None
         import threading
         self._auth_lock = threading.Lock()
     
@@ -163,6 +164,7 @@ class GoogleContactsConnector:
                 new_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http())
                 return HttpRequest(new_http, *args, **kwargs)
 
+            self._creds = creds
             self.service = build('people', 'v1', credentials=creds, requestBuilder=build_request)
     
     def fetch_contacts(self) -> List[Contact]:
@@ -192,6 +194,45 @@ class GoogleContactsConnector:
             if not page_token:
                 break
         
+        return contacts
+
+    def search_contact_live(self, query: str, timeout_seconds: float = 2.0) -> List[Contact]:
+        """
+        Thread-safe live Google Contacts search with strict socket timeout.
+        Raises on transport/API errors so callers can flag degraded=True cleanly.
+        """
+        if not self.service:
+            self.authenticate()
+
+        if not query or not query.strip():
+            return []
+
+        import httplib2
+        import google_auth_httplib2
+
+        req = self.service.people().searchContacts(
+            query=query.strip(),
+            readMask='names,emailAddresses,phoneNumbers,organizations,addresses,biographies,userDefined'
+        )
+        if self._creds is not None:
+            timed_http = google_auth_httplib2.AuthorizedHttp(
+                self._creds,
+                http=httplib2.Http(timeout=timeout_seconds)
+            )
+            results = req.execute(http=timed_http)
+        else:
+            results = req.execute()
+
+        results_list = results.get('results', [])
+        contacts = []
+        for r in results_list:
+            person = r.get('person', {})
+            contact = self._convert_to_contact(person)
+            if contact:
+                # Also attach all normalized phones from person in case secondary phone matched
+                raw_phones = [p.get('value', '') for p in person.get('phoneNumbers', []) if p.get('value')]
+                contact._all_raw_phones = raw_phones
+                contacts.append(contact)
         return contacts
 
     def search_contact(self, query: str) -> List[Contact]:
@@ -235,10 +276,11 @@ class GoogleContactsConnector:
         if emails:
             contact.email = emails[0].get('value')
         
-        # Extract phone
+        # Extract phone (and preserve all phone numbers for snapshot lookup)
         phones = person.get('phoneNumbers', [])
         if phones:
             contact.phone = phones[0].get('value')
+            contact._all_raw_phones = [p.get('value', '') for p in phones if p.get('value')]
         
         # Extract company and Job Title (escooter1)
         orgs = person.get('organizations', [])

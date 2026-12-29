@@ -1,10 +1,41 @@
 """
 Sync engine for coordinating contact synchronization in V2 architecture.
 """
-from typing import List, Dict
+from typing import List, Dict, Optional
 import threading
 
-from contact_model import Contact, ContactStore
+from contact_model import Contact, ContactStore, normalize_phone
+
+
+def contact_to_lookup_dict(contact: Contact) -> dict:
+    """Serialize a Contact into the exact /lookup-phone JSON contact object."""
+    addr = contact.addresses[0] if contact.addresses else {}
+    escooters: List[str] = []
+    if hasattr(contact, 'extra_fields') and isinstance(contact.extra_fields, dict):
+        for k in sorted(contact.extra_fields.keys()):
+            if k.startswith('escooter'):
+                val = str(contact.extra_fields.get(k) or '').strip()
+                if val and val not in escooters:
+                    escooters.append(val)
+
+    google_res = None
+    if hasattr(contact, 'source_ids') and isinstance(contact.source_ids, dict):
+        google_res = contact.source_ids.get('google')
+
+    return {
+        'customer_uid': getattr(contact, 'custom_id', None) or None,
+        'first_name': contact.first_name or None,
+        'last_name': contact.last_name or None,
+        'phone': contact.normalized_phone or contact.phone or None,
+        'email': contact.email or None,
+        'suburb': addr.get('city') or None,
+        'address_line_1': addr.get('street') or None,
+        'postcode': addr.get('postal_code') or None,
+        'escooters': escooters,
+        'notes': contact.notes or None,
+        'google_resource': google_res or None,
+    }
+
 
 class SyncEngine:
     """Coordinates contact synchronization across multiple sources in memory."""
@@ -13,6 +44,44 @@ class SyncEngine:
         self.store = ContactStore()
         self.connectors = {}
         self.lock = threading.Lock()
+        # Lock-free immutable dict reference swapped atomically on sync/upsert
+        self._phone_snapshot: Dict[str, dict] = {}
+
+    def lookup_phone_in_memory(self, norm_phone: str) -> Optional[dict]:
+        """Lock-free O(1) lookup against the latest atomic phone snapshot."""
+        if not norm_phone:
+            return None
+        return self._phone_snapshot.get(norm_phone)
+
+    def cache_contact_in_snapshot(self, contact: Contact):
+        """Atomically insert/update a single contact in the lock-free phone snapshot (copy-on-write)."""
+        entry = contact_to_lookup_dict(contact)
+        phones_to_index = set()
+        if contact.normalized_phone and len(contact.normalized_phone) >= 8:
+            phones_to_index.add(contact.normalized_phone)
+        for raw_p in getattr(contact, '_all_raw_phones', []) or []:
+            np = normalize_phone(raw_p)
+            if np and len(np) >= 8:
+                phones_to_index.add(np)
+        if not phones_to_index:
+            return
+        new_snap = dict(self._phone_snapshot)
+        for np in phones_to_index:
+            new_snap[np] = entry
+        self._phone_snapshot = new_snap
+
+    def _rebuild_phone_snapshot(self):
+        """Rebuild and atomically swap the lock-free phone snapshot from current ContactStore."""
+        new_snap: Dict[str, dict] = {}
+        for c in self.store.get_all_contacts():
+            entry = contact_to_lookup_dict(c)
+            if c.normalized_phone and len(c.normalized_phone) >= 8:
+                new_snap[c.normalized_phone] = entry
+            for raw_p in getattr(c, '_all_raw_phones', []) or []:
+                np = normalize_phone(raw_p)
+                if np and len(np) >= 8 and np not in new_snap:
+                    new_snap[np] = entry
+        self._phone_snapshot = new_snap
     
     def register_connector(self, name: str, connector):
         """Register a contact source connector."""
@@ -111,6 +180,7 @@ class SyncEngine:
                 
             # Webforms are authoritative for the data they provide.
             self.store.add_contact(contact, source_of_truth=source_name, authoritative=True)
+            self.cache_contact_in_snapshot(contact)
             
             # Instant push to Google so the contact appears on the phone quickly,
             # without relying on any Square webhook round-trip.
@@ -233,6 +303,9 @@ class SyncEngine:
             if not ok:
                 raise RuntimeError('Google push_contact returned false')
 
+            self.store.add_contact(contact, source_of_truth='operations', authoritative=True)
+            self.cache_contact_in_snapshot(contact)
+
             print(f"[OPS-CONTACT] Successfully synced {customer_uid} to Google ({contact.source_ids.get('google')})")
             return {
                 'status': 'ok',
@@ -271,6 +344,13 @@ class SyncEngine:
             ok = google_conn.delete_contact(target.source_ids['google'])
             if not ok:
                 raise RuntimeError('Google delete_contact returned false')
+
+            # Remove matching customer_uid or phone from lock-free snapshot
+            new_snap = {
+                k: v for k, v in self._phone_snapshot.items()
+                if v.get('customer_uid') != customer_uid and k != target.normalized_phone
+            }
+            self._phone_snapshot = new_snap
 
             return {
                 'status': 'deleted',
@@ -352,6 +432,8 @@ class SyncEngine:
             # 3. Push Unified Data Back to ALL Sources
             unified_contacts = self.store.get_all_contacts()
             success = self.push_to_all_sources(unified_contacts)
+            # Atomically publish fresh lock-free phone snapshot
+            self._rebuild_phone_snapshot()
             
             print("\n" + "=" * 60)
             print(f"v2.4.0 Synchronization cycle completed. {len(unified_contacts)} unique contacts.")

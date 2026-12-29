@@ -7,6 +7,9 @@ import hmac
 import hashlib
 import os
 
+from contact_model import normalize_phone
+from sync_engine import contact_to_lookup_dict
+
 class WebhookServer:
     def __init__(self, sync_engine, port=7173):
         self.app = Flask(__name__)
@@ -24,6 +27,7 @@ class WebhookServer:
         self.app.route('/webhooks/square', methods=['POST'])(self.handle_square)
         self.app.route('/ops-contact-sync', methods=['POST'])(self.handle_ops_contact_sync)
         self.app.route('/webhooks/operations/contact', methods=['POST'])(self.handle_ops_contact_sync)
+        self.app.route('/lookup-phone', methods=['POST'])(self.handle_lookup_phone)
         self.app.route('/cleanup-duplicates', methods=['GET', 'POST'])(self.trigger_cleanup)
 
     def health_check(self):
@@ -170,6 +174,90 @@ class WebhookServer:
             return True
         received = request.headers.get('X-API-Key', '').strip()
         return received == expected
+
+    def handle_lookup_phone(self):
+        """
+        Fast, lock-free phone lookup for Operations onboarding contact verification.
+        Checks atomic in-memory snapshot first (<2ms), then optional live Google Contacts fallback (2.0s timeout).
+        """
+        if not self._check_ops_api_key():
+            return jsonify({'error': 'unauthorized'}), 401
+
+        payload = request.get_json(silent=True) or {}
+        raw_phone = str(payload.get('phone') or '').strip()
+        live_google_fallback = bool(payload.get('live_google_fallback', True))
+
+        norm = normalize_phone(raw_phone)
+        if len(norm) < 8:
+            return jsonify({
+                'error': 'invalid_phone',
+                'message': 'Phone number must contain at least 8 digits',
+                'normalized_phone': norm,
+            }), 400
+
+        # 1. Lock-free in-memory snapshot lookup
+        cached = self.engine.lookup_phone_in_memory(norm)
+        if cached is not None:
+            return jsonify({
+                'found': True,
+                'source': 'memory_cache',
+                'degraded': False,
+                'normalized_phone': norm,
+                'contact': cached,
+            }), 200
+
+        # 2. Optional live Google Contacts search fallback (never blocks on sync_all lock)
+        if live_google_fallback and 'google' in self.engine.connectors:
+            google_conn = self.engine.connectors['google']
+            queries = [norm]
+            if norm.startswith('0') and len(norm) == 10:
+                queries.append(f"+61{norm[1:]}")
+
+            try:
+                for q in queries:
+                    if hasattr(google_conn, 'search_contact_live'):
+                        candidates = google_conn.search_contact_live(q, timeout_seconds=2.0)
+                    elif hasattr(google_conn, 'search_contact'):
+                        candidates = google_conn.search_contact(q)
+                    else:
+                        candidates = []
+
+                    matched_gc = None
+                    for gc in candidates:
+                        if gc.normalized_phone == norm:
+                            matched_gc = gc
+                            break
+                        all_raw = getattr(gc, '_all_raw_phones', []) or []
+                        if any(normalize_phone(rp) == norm for rp in all_raw):
+                            matched_gc = gc
+                            break
+
+                    if matched_gc is not None:
+                        self.engine.cache_contact_in_snapshot(matched_gc)
+                        return jsonify({
+                            'found': True,
+                            'source': 'google_live',
+                            'degraded': False,
+                            'normalized_phone': norm,
+                            'contact': contact_to_lookup_dict(matched_gc),
+                        }), 200
+            except Exception as e:
+                print(f"[LOOKUP-PHONE] Live Google fallback degraded for {norm}: {e}")
+                return jsonify({
+                    'found': False,
+                    'source': 'none',
+                    'degraded': True,
+                    'normalized_phone': norm,
+                    'contact': None,
+                }), 200
+
+        return jsonify({
+            'found': False,
+            'source': 'none',
+            'degraded': False,
+            'normalized_phone': norm,
+            'contact': None,
+        }), 200
 
     def handle_ops_contact_sync(self):
         """Operations portal -> contact sync exchange endpoint."""
