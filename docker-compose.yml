@@ -195,7 +195,7 @@ services:
       - 1.1.1.1
     environment:
       - PORT=4317
-      - CUPS_SERVER_URL=${CUPS_SERVER_URL:-http://172.17.43.12:631}
+      - CUPS_SERVER_URL=${CUPS_SERVER_URL:-http://172.17.43.11:631}
       - CUPS_PRINTER_NAME=${CUPS_PRINTER_NAME:-oys_label_printer_ql810w}
       - LABEL_HEIGHT_MM=${LABEL_HEIGHT_MM:-28}
     ports:

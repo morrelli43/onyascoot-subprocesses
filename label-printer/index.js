@@ -12,7 +12,7 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = parseInt(process.env.PORT || "4317", 10);
-const CUPS_SERVER_URL = process.env.CUPS_SERVER_URL || "http://172.17.43.12:631";
+const CUPS_SERVER_URL = process.env.CUPS_SERVER_URL || "http://172.17.43.11:631";
 const CUPS_PRINTER_NAME = process.env.CUPS_PRINTER_NAME || "oys_label_printer_ql810w";
 const DEFAULT_LABEL_HEIGHT_MM = parseInt(process.env.LABEL_HEIGHT_MM || "28", 10);
 
