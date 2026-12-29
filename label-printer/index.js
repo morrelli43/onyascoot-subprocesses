@@ -643,7 +643,7 @@ function sendPdfToCups(pdfBuffer, options = {}) {
       },
       "job-attributes-tag": {
         "media": `custom_62x${heightMm}mm_62x${heightMm}mm`,
-        "print-quality": 5, // High
+        "print-quality": "normal",
       },
       data: pdfBuffer,
     };
